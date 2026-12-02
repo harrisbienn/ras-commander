@@ -15,6 +15,7 @@ from pathlib import Path
 
 import h5py
 import numpy as np
+import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -299,15 +300,14 @@ def _write_single_variable_boundary_hdf(
     variable: str,
     values: np.ndarray,
     units: str,
+    start_time: bytes = b"18Sep2019 13:00:00",
 ) -> None:
     column = variable.title()
     with h5py.File(path, "w") as hdf_file:
         plan_information = hdf_file.create_group(
             "Plan Data/Plan Information"
         )
-        plan_information.attrs["Simulation Start Time"] = (
-            b"18Sep2019 13:00:00"
-        )
+        plan_information.attrs["Simulation Start Time"] = start_time
         hdf_file.create_dataset(
             f"{SERIES_BASE}/Time",
             data=np.asarray([0.0, 1.0 / 24.0]),
@@ -378,6 +378,28 @@ def test_arrow_hydrograph_writer_omits_all_nonfinite_variables(tmp_path):
     assert metadata["empty_reason"] == (
         "no_available_flow_or_stage_series_in_result"
     )
+
+
+def test_arrow_hydrograph_writer_preserves_out_of_range_dates(tmp_path):
+    source = tmp_path / "future.p01.hdf"
+    output = tmp_path / "hydrograph.parquet"
+    _write_single_variable_boundary_hdf(
+        source,
+        variable="flow",
+        values=np.asarray([1.0, 2.0]),
+        units="cfs",
+        start_time=b"01Jan3000 23:00:00",
+    )
+
+    _ProductRenderers.write_hydrographs(source, output)
+
+    table = pq.read_table(output)
+    assert table.schema.remove_metadata() == EXPECTED_PARQUET_SCHEMA.set(
+        0, pa.field("time", pa.timestamp("us"))
+    )
+    assert [value.isoformat() for value in table.column("time").to_pylist()] == [
+        "3000-01-01T23:00:00", "3000-01-02T00:00:00",
+    ]
 
 
 def test_arrow_hydrograph_writer_accepts_one_available_variable(
@@ -873,15 +895,32 @@ def test_export_existing_producer_hdfs_read_only(tmp_path):
         ] is False
         assert (output / HdfResultsProducts.MANIFEST_FILENAME).is_file()
         table = pq.read_table(output / "hydraulic-hydrographs.parquet")
-        assert table.schema.remove_metadata() == EXPECTED_PARQUET_SCHEMA
+        producer_series = HdfResultsMesh.get_boundary_conditions_timeseries(source)
+        expected_rows = sum(
+            producer_series[variable].size
+            for variable in ("flow", "stage")
+            if variable in producer_series and np.isfinite(producer_series[variable]).any()
+        )
+        assert table.num_rows == expected_rows
+        expected_schema = EXPECTED_PARQUET_SCHEMA
+        if expected_rows:
+            source_times = producer_series.indexes["time"]
+            if not (
+                pd.Timestamp.min <= source_times.min()
+                and source_times.max() <= pd.Timestamp.max
+            ):
+                expected_schema = expected_schema.set(
+                    0, pa.field("time", pa.timestamp("us"))
+                )
+            assert table.column("time").unique().sort().to_pylist() == (
+                source_times.unique().sort_values().tolist()
+            )
+        assert table.schema.remove_metadata() == expected_schema
         table_metadata = manifest["assets"]["hydraulic-hydrographs"]["table"]
         if source.name == "DavisStormSystem.p02.hdf":
             assert table.num_rows == 434
             assert table_metadata["variables"] == ["flow", "stage"]
             assert table_metadata["empty_reason"] is None
-            producer_series = (
-                HdfResultsMesh.get_boundary_conditions_timeseries(source)
-            )
             table_frame = table.to_pandas()
             for variable in ("flow", "stage"):
                 observed = table_frame.loc[
