@@ -432,6 +432,20 @@ def test_arrow_hydrograph_writer_accepts_one_available_variable(
     assert metadata["empty_reason"] is None
 
 
+def test_qaqc_reports_nonfinite_physical_cell_error_even_with_a_finite_maximum(tmp_path):
+    source = tmp_path / "synthetic.p01.hdf"
+    _write_export_hdf(source, ghost_cell=True)
+    with h5py.File(source, "r+") as hdf:
+        errors = hdf[f"{SUMMARY_BASE}/2D Flow Areas/Mesh/Cell Maximum Water Surface Error"]
+        errors[:] = [np.nan, 0.03, np.nan]
+
+    qaqc = HdfResultsProducts._numerical_qaqc(source)
+    summary = qaqc["mesh"]["maximum_water_surface_error"]
+    assert summary["row_count"] == 2
+    assert summary["finite_row_count"] == 1
+    assert summary["maximum"] == pytest.approx(0.03)
+
+
 def test_export_generates_deterministic_arrow_and_geospatial_package(
     tmp_path,
     caplog,

@@ -919,11 +919,13 @@ class HdfResultsProducts:
         if attributes is None:
             return {
                 "row_count": 0,
+                "finite_row_count": 0,
                 "maximum": None,
                 "datasets": [],
                 "missing_meshes": [],
             }
         row_count = 0
+        finite_row_count = 0
         maximum: float | None = None
         datasets = []
         missing_meshes = []
@@ -961,6 +963,7 @@ class HdfResultsProducts:
                 )
                 values = np.asarray(read_typed(dataset, selection), dtype=float)
                 finite = values[np.isfinite(values)]
+                finite_row_count += int(finite.size)
                 if finite.size:
                     chunk_maximum = float(np.max(finite))
                     maximum = (
@@ -970,6 +973,7 @@ class HdfResultsProducts:
                     )
         return {
             "row_count": row_count,
+            "finite_row_count": finite_row_count,
             "maximum": maximum,
             "datasets": datasets,
             "missing_meshes": missing_meshes,
