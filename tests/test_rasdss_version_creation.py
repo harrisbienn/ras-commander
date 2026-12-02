@@ -1,7 +1,7 @@
 """HEC-DSS major-version creation coverage."""
 
 import numpy as np
-from datetime import datetime
+from datetime import datetime, timedelta
 import hashlib
 import subprocess
 import sys
@@ -17,6 +17,71 @@ def _configure_dss_or_skip():
     except Exception as exc:
         pytest.skip(f"HEC-DSS Java bridge unavailable: {exc}")
     return RasDss
+
+
+def test_catalog_preserves_each_physical_block_under_documented_time_series_aliases():
+    source = {}
+    for day in range(29):
+        date = (datetime(2016, 3, 8) + timedelta(days=day)).strftime("%d%b%Y")
+        for parameter in ("FLOW", "FLOW-INFLOW", "ELEV"):
+            source[f"//RES/{parameter}/{date}/5Minute/Run:Hybrid/"] = 105
+    for month in ("01Mar2016", "01Apr2016"):
+        source[f"//RES/PRECIP-INC/{month}/1Hour/Run:Hybrid/"] = 100
+    target = {path.upper().replace("/5MINUTE/", "/5MIN/"): code for path, code in source.items()}
+    origin = RasDss._conversion_catalog_keys(source, source.__getitem__)
+    assert len(origin) == 89
+    assert origin == RasDss._conversion_catalog_keys(target, target.__getitem__)
+
+    first, *others = target
+    for changed in (others, [*target, first.replace("/RES/", "/OTHER/")],
+                    [*others, first.replace("08MAR2016", "08MAR2015")]):
+        assert origin != RasDss._conversion_catalog_keys(changed, lambda path: 105)
+
+
+@pytest.mark.parametrize("code", [110, 200, 430])
+def test_minute_alias_is_limited_to_regular_time_series(code):
+    path = "/a/b/c/d/5Minute/f/"
+    short = "/A/B/C/D/5MIN/F/"
+    index = RasDss._conversion_catalog_keys
+    assert index([path], lambda p: code) != index([short], lambda p: code)
+    assert index([path], lambda p: 105) != index([short], lambda p: code)
+    assert index([path], lambda p: code) == index([path.upper()], lambda p: code)
+    assert index([path], lambda p: 105) != index([path.replace("5Minute", "5Minutes")], lambda p: 105)
+
+
+@pytest.mark.parametrize("second", ["5MIN", "5MINUTE", "5Minute"])
+def test_conversion_rejects_colliding_physical_paths(second):
+    paths = ["/A/B/C/D/5Minute/F/", f"/A/B/C/D/{second}/F/"]
+    with pytest.raises(RuntimeError, match="Duplicate physical"):
+        RasDss._conversion_catalog_keys(paths, lambda p: 100)
+
+
+def test_conversion_keeps_other_e_parts_literal_and_requires_a_known_type_for_minute_tokens():
+    grid = "/SHG/B/PRECIP/08Mar2016:1800/08Mar2016:1900/F/"
+    # Native type lookup is unnecessary for literal grid timestamps.
+    assert list(RasDss._conversion_catalog_keys([grid], {}.__getitem__)) == [grid.upper()]
+    with pytest.raises(RuntimeError, match="determine DSS record type"):
+        RasDss._conversion_catalog_keys(["/A/B/C/D/5MIN/F/"], lambda p: 0)
+    assert len(RasDss._conversion_catalog_keys(
+        ["/A/straße/FLOW/D/5Min/F/", "/a/STRASSE/FLOW/d/5Minute/f/"], lambda p: 100
+    )) == 2
+
+
+def test_native_minute_series_conversion_preserves_blocks_and_values(tmp_path):
+    dss = _configure_dss_or_skip()
+    source, output = tmp_path / "regular7.dss", tmp_path / "regular6.dss"
+    pathname = "//Reservoir/FLOW//5Minute/Run:Example/"
+    times = pd.date_range("2016-03-08 23:45", periods=10, freq="5min")
+    values = np.arange(len(times), dtype=float) + 1.25
+    dss.write_timeseries(source, pathname, times, values, units="CFS", data_type="INST-VAL", dss_version=7)
+    result = dss.convert_file_version(source, output, 6)
+    assert (result["source_version"], result["output_version"]) == (7, 6)
+    assert result["record_count"] == len(dss.get_catalog(source)) == len(dss.get_catalog(output))
+    first_output_block = dss.get_catalog(output)["pathname"].iloc[0].split("/")
+    first_output_block[4] = ""
+    reread = dss.read_timeseries(output, "/".join(first_output_block))
+    assert reread.index.equals(times.rename("datetime"))
+    np.testing.assert_array_equal(reread["value"].to_numpy(), values)
 
 
 def test_write_timeseries_can_create_version_6_file(tmp_path):
