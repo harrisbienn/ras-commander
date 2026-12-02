@@ -60,9 +60,7 @@ from numbers import Real
 from pathlib import Path
 import shutil
 import tempfile
-from numbers import Real
-from typing import Any
-from typing import Any, Dict, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple, Union
 from uuid import uuid4
 
 # Lazy imports - these are always needed for type hints and basic operations
@@ -3577,6 +3575,48 @@ class RasDss:
 
 
     @staticmethod
+    def _conversion_catalog_keys(pathnames: Iterable[str], record_type: Callable[[str], int]) -> Dict[str, bool]:
+        """Index physical blocks, resolving minute aliases only for regular time series."""
+        upper_ascii = str.maketrans("abcdefghijklmnopqrstuvwxyz", "ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        keys = {}
+        for pathname in pathnames:
+            parts = str(pathname).translate(upper_ascii).split("/")
+            if len(parts) != 8 or parts[0] or parts[-1]:
+                raise RuntimeError(f"Invalid physical DSS pathname: {pathname}")
+            minute = re.fullmatch(r"([1-9][0-9]*)MIN(?:UTE)?", parts[5])
+            regular_minute = False
+            if minute:
+                code = record_type(str(pathname))
+                if code <= 0:
+                    raise RuntimeError(f"Cannot determine DSS record type: {pathname}")
+                # HecDSSDataAttributes.REGULAR_TIME_SERIES and REGULAR_TIME_SERIES_DOUBLES.
+                regular_minute = code in (100, 105)
+                if regular_minute:
+                    parts[5] = minute.group(1) + "MIN"
+            key = "/".join(parts)
+            if key in keys:
+                raise RuntimeError(f"Duplicate physical DSS pathname after normalization: {pathname}")
+            keys[key] = regular_minute
+        return keys
+
+    @staticmethod
+    def _conversion_catalog(dss_file: Path) -> Dict[str, bool]:
+        """Read the uncondensed catalog and query types on the same native handle."""
+        RasDss._configure_jvm()
+        from jnius import autoclass
+
+        handle = autoclass("hec.heclib.dss.HecDSSUtilities")()
+        try:
+            if handle.setDSSFileName(str(dss_file)) != 0:
+                raise RuntimeError(f"Cannot open DSS conversion catalog: {dss_file}")
+            return RasDss._conversion_catalog_keys(handle.getCatalog(False), handle.recordType)
+        finally:
+            try:
+                handle.closeDSSFile()
+            finally:
+                handle.done()
+
+    @staticmethod
     @log_call
     def convert_file_version(
         source_dss: Union[str, Path],
@@ -3586,11 +3626,11 @@ class RasDss:
         """Create a DSS6/7 derivative through HEC's native conversion API.
 
         Never replace a source or existing destination. Check the resulting
-        major version and complete pathname catalog before publishing the
-        derivative. Callers must additionally verify engineering values and
-        metadata for their selected records. In particular, create synthetic
-        grids in DSS7 before converting to DSS6; direct grid writes into a
-        pre-created DSS6 file are not an equivalent conversion path.
+        major version and every physical catalog block before publishing the
+        derivative. Catalog comparison ignores ASCII pathname case and accepts
+        numeric MIN/MINUTE aliases for regular time series. Callers must also
+        verify engineering values and metadata for their selected records.
+        Create synthetic grids in DSS7 before converting them to DSS6.
 
         Args:
             source_dss: Existing DSS6 or DSS7 input.
@@ -3611,7 +3651,7 @@ class RasDss:
         if output.exists():
             raise FileExistsError(f"Output DSS already exists: {output}")
         source_version = RasDss.get_file_version(source)
-        source_paths = sorted(RasDss.get_catalog(source)["pathname"].tolist())
+        source_paths = RasDss._conversion_catalog(source)
         if not source_paths:
             raise ValueError("Source DSS catalog is empty")
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -3645,7 +3685,7 @@ class RasDss:
                     utility.done()
             if RasDss.get_file_version(staged) != version:
                 raise RuntimeError("Converted DSS has an unexpected major version")
-            if sorted(RasDss.get_catalog(staged)["pathname"].tolist()) != source_paths:
+            if RasDss._conversion_catalog(staged) != source_paths:
                 raise RuntimeError("Converted DSS pathname catalog differs from source")
             # The conversion utility can retain a cached native destination
             # handle after done(). Close this file explicitly before publishing;
