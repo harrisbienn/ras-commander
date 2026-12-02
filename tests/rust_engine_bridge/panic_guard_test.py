@@ -14,7 +14,10 @@ import pytest
 
 @pytest.fixture
 def native():
-    return pytest.importorskip("ras_commander_fast_hdf")
+    module = pytest.importorskip("ras_commander_fast_hdf")
+    if not hasattr(module, "_panic_for_test"):
+        pytest.skip("the installed native extension was built without test-hooks")
+    return module
 
 
 @pytest.fixture

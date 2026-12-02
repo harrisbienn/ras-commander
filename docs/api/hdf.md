@@ -670,6 +670,12 @@ footprints as raster support. It does not infer hydraulic acceptability:
 `hydraulic_qaqc: not_evaluated`. A result with no boundary-condition series gets
 a valid, empty Parquet table with the same schema rather than losing the asset.
 
+For `mesh.maximum_water_surface_error`, the numerical summary gives the
+physical cell row count (`row_count`), the number of finite physical values
+(`finite_row_count`), and any `missing_meshes`. The maximum uses the finite
+values. Compare both counts with the declared geometry when evaluating a
+whole-mesh limit. Ghost cells are excluded from both counts.
+
 Synthetic HDFs created by focused tests are labeled test artifacts. Real-file
 integration uses pre-existing producer HDFs read-only and does not run HEC-RAS
 or generate model output; it generates only temporary derivative packages.

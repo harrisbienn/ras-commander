@@ -2,8 +2,8 @@ name: Native HDF extension
 
 # The native extension (ras-commander-fast-hdf) is built and released from
 # https://github.com/gpt-cmdr/ras-commander-fast-hdf. This workflow installs the
-# published wheel from PyPI and runs ras-commander's binding and fallback tests
-# against it. It builds nothing.
+# published wheel from PyPI for binding and fallback tests. Panic injection
+# requires a separate test build because release wheels omit its private hooks.
 on:
   workflow_dispatch:
   pull_request:
@@ -94,3 +94,14 @@ jobs:
         env:
           RAS_COMMANDER_FAST_HDF: required
         run: python -m pytest tests/test_tabular_readers_core_install.py -q
+      - name: Panic containment with native test hooks
+        if: steps.native.outputs.available == 'true'
+        shell: bash
+        run: |
+          # Use the matching PyPI source distribution after all release-wheel tests.
+          version=$(python -c "from importlib.metadata import version; print(version('ras-commander-fast-hdf'))")
+          python -m pip install --force-reinstall --no-deps --no-cache-dir \
+            --no-binary ras-commander-fast-hdf --config-settings='build-args=--locked --features=test-hooks' \
+            "ras-commander-fast-hdf==$version"
+          python -c "import ras_commander_fast_hdf as n; assert callable(n._panic_for_test) and callable(n.HdfSession._panic_for_test)"
+          python -m pytest tests/rust_engine_bridge/panic_guard_test.py -q
