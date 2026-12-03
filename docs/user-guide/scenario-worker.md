@@ -56,7 +56,45 @@ Model execution and engineering acceptance remain separate gates.
 HEC-RAS scenario. It lets an orchestrator invoke RAS Commander from a dedicated
 RAS environment without importing RAS Commander into the orchestrator.
 
-The versioned request binds the scenario to:
+### Prepared hydraulic projects (request 1.4)
+
+Use request 1.4 for a prepared project with direct hourly precipitation and
+storage-area inflows supplied by independent upstream responses. Each request
+selects the active plan, geometry and unsteady file in a sealed source tree.
+The packaged schema is `contracts/scenario-worker-request-v1.4.schema.json`.
+
+```powershell
+python -m ras_commander.RasScenarioWorker --preflight --request request.json --result preflight.json
+```
+
+Preflight reads each receiving block and its active geometry, checks both the
+meteorological text and HDF settings, and opens private copies of the DSS files.
+For each receiver it checks the SHA-256 of signed, little-endian float64
+ordinates over the inclusive model window, the native CFS/INST-VAL metadata
+and the requested output interval. For rainfall it verifies an uninterrupted
+hourly grid family in millimetres, a stable footprint and explicit zeros on all
+valid cells after the forcing cutoff. The caller supplies the upstream response,
+product and source-storm identities and verifies their provenance, wet-grid
+equivalence and spatial coverage for its study.
+
+Specify absolute local paths for the project, executable, workspace and product
+directory. DSS paths are relative to the project. The prepared tree digest
+covers each regular file in case-insensitive relative path order, using UTF-8
+`<posix-path>\0<byte-count>\n<lowercase-file-sha256>\n` records. The
+selected plan must have no pre-existing result. New workspace, product and
+result destinations must be disjoint from the prepared tree.
+
+After operator release, invoke the same request without `--preflight` and with
+a new result path. The worker makes and authenticates an exclusive full compute
+copy, repeats input checks, applies `execution.timeout_seconds` to its single
+native attempt, checks the completed HDF time axis and exports hydraulic
+products. Null `execution.cores` preserves the prepared plan setting. The
+preflight receipt reports `solver_executed=false`. Numerical acceptance is
+evaluated from the completed worker products by the caller.
+
+### Coupled projects (requests 1.0–1.3)
+
+The coupled request binds the scenario to:
 
 - the source project checksum, full model-manifest identity, and exact template
   plan;
