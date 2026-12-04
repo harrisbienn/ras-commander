@@ -86,8 +86,8 @@ class RasScenarioWorkspace:
     plan_file: Path
     unsteady_number: str
     unsteady_file: Path
-    hydrology_source: Path
-    hydrology_file: Path
+    hydrology_source: Optional[Path]
+    hydrology_file: Optional[Path]
     result_hdf: Path
     boundary_mapping_ids: tuple[str, ...]
     simulation_start: Optional[str] = None

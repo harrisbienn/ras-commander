@@ -51,6 +51,7 @@ class RasScenarioWorker:
     REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.1"
     CRS_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.2"
     FORECAST_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.3"
+    HYDRAULIC_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.4"
     LEGACY_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.0"
     RESULT_SCHEMA = "ras-commander/scenario-worker-result/1.0"
 
@@ -181,8 +182,15 @@ class RasScenarioWorker:
     def run(
         request_path: Union[str, Path],
         result_path: Union[str, Path],
+        *,
+        preflight: bool = False,
     ) -> int:
-        """Execute one request and atomically write identity-bound evidence."""
+        """Execute one request, or inspect a prepared hydraulic request with preflight=True.
+
+        Preflight reads the source and writes a separate solver-free receipt.
+        Execution authenticates a new compute copy and uses the request's native timeout.
+        The result path is exclusive for either operation.
+        """
         request_file = Path(request_path).resolve()
         result_file = Path(result_path).resolve()
         started_at = _utc_now()
@@ -199,16 +207,36 @@ class RasScenarioWorker:
         timings: Dict[str, Any] = {}
         warnings: list[str] = []
 
+        safe_result = True
         try:
             retained_request = RasScenarioWorker._load_request(request_file)
             request_sha256 = _json_sha256(retained_request)
+            hydraulic = retained_request.get("schema") == RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA
+            if hydraulic:
+                from . import _prepared_hydraulics as hydraulics
+
+                safe_result = False
+                hydraulics.check_destinations(retained_request, request_file, result_file)
+                safe_result = True
             request = RasScenarioWorker._validate_request(retained_request)
+            if preflight:
+                if not hydraulic:
+                    _invalid("--preflight requires a prepared hydraulic request (1.4)")
+                _, evidence = hydraulics.prepare(request, copy_workspace=False)
+                _write_json_new(result_file, {
+                    "schema": "ras-commander/hydraulic-preflight/1.0",
+                    "request_sha256": request_sha256, "status": "passed",
+                    "solver_executed": False, "evidence": evidence,
+                })
+                return 0
             if result_file.exists():
                 existing_result = RasScenarioWorker._verify_completed_result(
                     result_file,
                     request_sha256=request_sha256,
                     specification_sha256=request["scenario"]["specification_sha256"],
                 )
+                if hydraulic:
+                    hydraulics.verify_source_identity(request)
                 if request["schema"] == RasScenarioWorker.FORECAST_REQUEST_SCHEMA:
                     RasScenarioWorker._verify_input_identities(request)
                     RasScenarioWorker._verify_forecast_reuse(request, existing_result)
@@ -240,48 +268,15 @@ class RasScenarioWorker:
                     exit_code=3,
                 )
 
-            RasScenarioWorker._verify_input_identities(request)
-            if request["schema"] == RasScenarioWorker.FORECAST_REQUEST_SCHEMA:
-                RasScenarioWorker._forecast_evidence(request)
-            links = tuple(
-                RasBoundaryLink.from_mapping(value)
-                for value in request["boundary_links"]
-            )
-            model_window = request["model_window"]
-            source_model = request["source_model"]
-            forcing_excess = request["forcing_excess"]
             execution_options = request["execution"]
-
             preparation_started = time.perf_counter()
             preparation = {"status": "in_progress"}
             try:
-                workspace = RasScenario.prepare_workspace(
-                    source_model["project"],
-                    request["workspace"],
-                    request["scenario"]["scenario_id"],
-                    source_model["template_plan"],
-                    request["hydrology"]["dss"],
-                    links,
-                    _parse_model_time(model_window["start"]),
-                    _parse_model_time(model_window["end"]),
-                    ras_exe_path=execution_options["ras_executable"],
-                    linked_asset_directories=source_model["linked_asset_directories"],
-                    linked_asset_cache_key=(
-                        source_model["model_manifest_sha256"]
-                        if source_model["linked_asset_mode"] == "shared-cache"
-                        else None
-                    ),
-                    forcing_excess_dss=forcing_excess["dss"],
-                    forcing_excess_pathname=forcing_excess["pathname"],
-                    forcing_excess_interpolation=forcing_excess["interpolation"],
-                    copy_hydrology=True,
-                    overwrite=False,
-                )
-                checks = RasScenario.validate_workspace(workspace, links)
-                evidence = RasScenario.inspect_workspace_evidence(
-                    workspace,
-                    links,
-                )
+                if hydraulic:
+                    workspace, evidence = hydraulics.prepare(request, copy_workspace=True)
+                    checks = {"prepared_hydraulic_inputs": True}
+                else:
+                    workspace, checks, evidence = RasScenarioWorker._prepare_coupled_workspace(request)
             finally:
                 timings["preparation_seconds"] = _elapsed(preparation_started)
             preparation = {
@@ -326,7 +321,10 @@ class RasScenarioWorker:
             execution = artifact.to_dict()
             if artifact.status != "succeeded":
                 raise RasScenarioWorker._artifact_failure(artifact)
-            if source_model["linked_asset_mode"] == "shared-cache":
+            if hydraulic:
+                hydraulics.check_result_axis(artifact.result_hdf, request["model_window"])
+            source_model = request.get("source_model")
+            if source_model and source_model["linked_asset_mode"] == "shared-cache":
                 preparation["linked_asset_cache_post_execution"] = (
                     RasScenario._prepare_linked_asset_cache(
                         workspace.project_folder.parent,
@@ -439,6 +437,13 @@ class RasScenarioWorker:
                     "retryable": failure.retryable,
                 },
             )
+            if not safe_result:
+                logger.error("Unsafe worker destination: %s", exc)
+                return failure.exit_code
+            if preflight:
+                result = {"schema": "ras-commander/hydraulic-preflight/1.0",
+                          "status": "failed", "solver_executed": False,
+                          "request_sha256": request_sha256, "error": result["error"]}
             try:
                 _write_json_new(result_file, result)
             except FileExistsError:
@@ -458,6 +463,50 @@ class RasScenarioWorker:
                 exc,
             )
             return failure.exit_code
+
+    @staticmethod
+    def _prepare_coupled_workspace(request: Mapping[str, Any]) -> tuple:
+        """Materialize and inspect a coupled version 1.0–1.3 scenario workspace."""
+        RasScenarioWorker._verify_input_identities(request)
+        if request["schema"] == RasScenarioWorker.FORECAST_REQUEST_SCHEMA:
+            RasScenarioWorker._forecast_evidence(request)
+        links = tuple(
+            RasBoundaryLink.from_mapping(value)
+            for value in request["boundary_links"]
+        )
+        model_window = request["model_window"]
+        source_model = request["source_model"]
+        forcing_excess = request["forcing_excess"]
+        execution_options = request["execution"]
+
+        workspace = RasScenario.prepare_workspace(
+            source_model["project"],
+            request["workspace"],
+            request["scenario"]["scenario_id"],
+            source_model["template_plan"],
+            request["hydrology"]["dss"],
+            links,
+            _parse_model_time(model_window["start"]),
+            _parse_model_time(model_window["end"]),
+            ras_exe_path=execution_options["ras_executable"],
+            linked_asset_directories=source_model["linked_asset_directories"],
+            linked_asset_cache_key=(
+                source_model["model_manifest_sha256"]
+                if source_model["linked_asset_mode"] == "shared-cache"
+                else None
+            ),
+            forcing_excess_dss=forcing_excess["dss"],
+            forcing_excess_pathname=forcing_excess["pathname"],
+            forcing_excess_interpolation=forcing_excess["interpolation"],
+            copy_hydrology=True,
+            overwrite=False,
+        )
+        checks = RasScenario.validate_workspace(workspace, links)
+        evidence = RasScenario.inspect_workspace_evidence(
+            workspace,
+            links,
+        )
+        return workspace, checks, evidence
 
     @staticmethod
     def _load_request(path: Path) -> Dict[str, Any]:
@@ -486,27 +535,20 @@ class RasScenarioWorker:
     @staticmethod
     def _validate_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
         forecast = payload.get("schema") == RasScenarioWorker.FORECAST_REQUEST_SCHEMA
+        hydraulic = payload.get("schema") == RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA
+        domain_fields = ({"prepared_model", "precipitation", "boundaries"} if hydraulic else
+                         {"source_model", "hydrology", "boundary_links", "forcing_excess"})
         _require_keys(
             payload,
-            required={
-                "schema",
-                "scenario",
-                "source_model",
-                "hydrology",
-                "boundary_links",
-                "forcing_excess",
-                "model_window",
-                "workspace",
-                "products",
-                "execution",
-            } | ({"initialization"} if forecast else set()),
-            optional={"retry"},
+            required={"schema", "scenario", "model_window", "workspace", "products", "execution"}
+                     | domain_fields | ({"initialization"} if forecast else set()),
+            optional=set() if hydraulic else {"retry"},
             label="request",
         )
         if payload["schema"] not in {
             RasScenarioWorker.REQUEST_SCHEMA, RasScenarioWorker.LEGACY_REQUEST_SCHEMA,
             RasScenarioWorker.CRS_REQUEST_SCHEMA,
-            RasScenarioWorker.FORECAST_REQUEST_SCHEMA,
+            RasScenarioWorker.FORECAST_REQUEST_SCHEMA, RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA,
         }:
             raise RasScenarioWorkerError(
                 f"Unsupported RAS worker request schema: {payload['schema']!r}",
@@ -531,6 +573,133 @@ class RasScenarioWorker:
             ),
         }
 
+        if hydraulic:
+            from ._prepared_hydraulics import validate_inputs
+            inputs = validate_inputs(payload)
+        else:
+            inputs = RasScenarioWorker._validate_coupled_inputs(payload, forecast)
+
+        window = _object(payload["model_window"], "model_window")
+        _require_keys(
+            window,
+            required={"start", "end", "time_zone"} | ({"output_interval_minutes"} if hydraulic else set()),
+            optional=set(),
+            label="model_window",
+        )
+        start = _parse_model_time(window["start"])
+        end = _parse_model_time(window["end"])
+        if (forecast or hydraulic) and any(value.second or value.microsecond for value in (start, end)):
+            _invalid("Forecast model-window timestamps must be minute-aligned for native plan text")
+        if end <= start:
+            _invalid("model_window.end must be later than model_window.start")
+        normalized_window = {
+            "start": start.isoformat(timespec="seconds"),
+            "end": end.isoformat(timespec="seconds"),
+            "time_zone": _nonempty_string(
+                window["time_zone"], "model_window.time_zone"
+            ),
+        }
+
+        if hydraulic:
+            normalized_window["output_interval_minutes"] = _positive_int(
+                window["output_interval_minutes"], "model_window.output_interval_minutes"
+            )
+        product_config = _object(payload["products"], "products")
+        explicit_crs = hydraulic or payload["schema"] in {RasScenarioWorker.CRS_REQUEST_SCHEMA, RasScenarioWorker.FORECAST_REQUEST_SCHEMA}
+        _require_keys(
+            product_config,
+            required={"directory", "crs_policy"} if explicit_crs else {"directory"},
+            optional={"resolution", "max_dimension", "nodata", "include_preview"},
+            label="products",
+        )
+        resolution = product_config.get("resolution")
+        if resolution is not None:
+            resolution = _positive_number(resolution, "products.resolution")
+        max_dimension = product_config.get("max_dimension", 2048)
+        if (
+            isinstance(max_dimension, bool)
+            or not isinstance(max_dimension, int)
+            or max_dimension < 64
+        ):
+            _invalid("products.max_dimension must be an integer of at least 64")
+        nodata = product_config.get("nodata", -9999.0)
+        if (
+            isinstance(nodata, bool)
+            or not isinstance(nodata, (int, float))
+            or not math.isfinite(nodata)
+        ):
+            _invalid("products.nodata must be finite and numeric")
+        include_preview = product_config.get("include_preview", True)
+        if not isinstance(include_preview, bool):
+            _invalid("products.include_preview must be boolean")
+
+        execution = _object(payload["execution"], "execution")
+        _require_keys(
+            execution,
+            required={"ras_executable", "timeout_seconds", "cores"} | ({"executable_sha256"} if hydraulic else set()),
+            optional=set(),
+            label="execution",
+        )
+
+        retry = None
+        if payload.get("retry") is not None:
+            retry_config = _object(payload["retry"], "retry")
+            _require_keys(
+                retry_config,
+                required={"prior_request", "prior_result"},
+                optional=set(),
+                label="retry",
+            )
+            retry = {
+                "prior_request": _resolved_path(
+                    retry_config["prior_request"], "retry.prior_request"
+                ),
+                "prior_result": _resolved_path(
+                    retry_config["prior_result"], "retry.prior_result"
+                ),
+            }
+
+        normalized_request = {
+            "schema": payload["schema"],
+            "scenario": normalized_scenario,
+            **inputs,
+            "model_window": normalized_window,
+            "workspace": _resolved_path(payload["workspace"], "workspace"),
+            "products": {
+                "directory": _resolved_path(
+                    product_config["directory"], "products.directory"
+                ),
+                "resolution": resolution,
+                "max_dimension": max_dimension,
+                "nodata": float(nodata),
+                "include_preview": include_preview,
+                **({"crs_policy": _choice(product_config["crs_policy"], "products.crs_policy",
+                                         {"strict", "result_geometry"})} if explicit_crs else {}),
+            },
+            "execution": {
+                "ras_executable": _resolved_path(
+                    execution["ras_executable"], "execution.ras_executable"
+                ),
+                "timeout_seconds": _positive_int(
+                    execution["timeout_seconds"], "execution.timeout_seconds"
+                ),
+                "cores": (None if hydraulic and execution["cores"] is None else
+                          _positive_int(execution["cores"], "execution.cores")),
+                **({"executable_sha256": _sha256_string(execution["executable_sha256"],
+                                                        "execution.executable_sha256")} if hydraulic else {}),
+            },
+        }
+        if retry is not None:
+            normalized_request["retry"] = retry
+        if forecast:
+            try:
+                normalized_request["initialization"] = _validate_binding(payload["initialization"], normalized_request)
+            except (ValueError, TypeError) as exc:
+                _invalid(str(exc))
+        return normalized_request
+
+    @staticmethod
+    def _validate_coupled_inputs(payload: Mapping[str, Any], forecast: bool) -> dict:
         source = _object(payload["source_model"], "source_model")
         _require_keys(
             source,
@@ -640,120 +809,8 @@ class RasScenarioWorker:
         if len({link["mapping_id"] for link in links}) != len(links):
             _invalid("boundary_links mapping_id values must be unique")
 
-        window = _object(payload["model_window"], "model_window")
-        _require_keys(
-            window,
-            required={"start", "end", "time_zone"},
-            optional=set(),
-            label="model_window",
-        )
-        start = _parse_model_time(window["start"])
-        end = _parse_model_time(window["end"])
-        if forecast and any(value.second or value.microsecond for value in (start, end)):
-            _invalid("Forecast model-window timestamps must be minute-aligned for native plan text")
-        if end <= start:
-            _invalid("model_window.end must be later than model_window.start")
-        normalized_window = {
-            "start": start.isoformat(timespec="seconds"),
-            "end": end.isoformat(timespec="seconds"),
-            "time_zone": _nonempty_string(
-                window["time_zone"], "model_window.time_zone"
-            ),
-        }
-
-        product_config = _object(payload["products"], "products")
-        explicit_crs = payload["schema"] in {RasScenarioWorker.CRS_REQUEST_SCHEMA, RasScenarioWorker.FORECAST_REQUEST_SCHEMA}
-        _require_keys(
-            product_config,
-            required={"directory", "crs_policy"} if explicit_crs else {"directory"},
-            optional={"resolution", "max_dimension", "nodata", "include_preview"},
-            label="products",
-        )
-        resolution = product_config.get("resolution")
-        if resolution is not None:
-            resolution = _positive_number(resolution, "products.resolution")
-        max_dimension = product_config.get("max_dimension", 2048)
-        if (
-            isinstance(max_dimension, bool)
-            or not isinstance(max_dimension, int)
-            or max_dimension < 64
-        ):
-            _invalid("products.max_dimension must be an integer of at least 64")
-        nodata = product_config.get("nodata", -9999.0)
-        if (
-            isinstance(nodata, bool)
-            or not isinstance(nodata, (int, float))
-            or not math.isfinite(nodata)
-        ):
-            _invalid("products.nodata must be finite and numeric")
-        include_preview = product_config.get("include_preview", True)
-        if not isinstance(include_preview, bool):
-            _invalid("products.include_preview must be boolean")
-
-        execution = _object(payload["execution"], "execution")
-        _require_keys(
-            execution,
-            required={"ras_executable", "timeout_seconds", "cores"},
-            optional=set(),
-            label="execution",
-        )
-
-        retry = None
-        if payload.get("retry") is not None:
-            retry_config = _object(payload["retry"], "retry")
-            _require_keys(
-                retry_config,
-                required={"prior_request", "prior_result"},
-                optional=set(),
-                label="retry",
-            )
-            retry = {
-                "prior_request": _resolved_path(
-                    retry_config["prior_request"], "retry.prior_request"
-                ),
-                "prior_result": _resolved_path(
-                    retry_config["prior_result"], "retry.prior_result"
-                ),
-            }
-
-        normalized_request = {
-            "schema": payload["schema"],
-            "scenario": normalized_scenario,
-            "source_model": normalized_source,
-            "hydrology": hydrology,
-            "boundary_links": links,
-            "forcing_excess": forcing,
-            "model_window": normalized_window,
-            "workspace": _resolved_path(payload["workspace"], "workspace"),
-            "products": {
-                "directory": _resolved_path(
-                    product_config["directory"], "products.directory"
-                ),
-                "resolution": resolution,
-                "max_dimension": max_dimension,
-                "nodata": float(nodata),
-                "include_preview": include_preview,
-                **({"crs_policy": _choice(product_config["crs_policy"], "products.crs_policy",
-                                         {"strict", "result_geometry"})} if explicit_crs else {}),
-            },
-            "execution": {
-                "ras_executable": _resolved_path(
-                    execution["ras_executable"], "execution.ras_executable"
-                ),
-                "timeout_seconds": _positive_int(
-                    execution["timeout_seconds"], "execution.timeout_seconds"
-                ),
-                "cores": _positive_int(execution["cores"], "execution.cores"),
-            },
-        }
-        if retry is not None:
-            normalized_request["retry"] = retry
-        if forecast:
-            try:
-                normalized_request["initialization"] = _validate_binding(payload["initialization"], normalized_request)
-            except (ValueError, TypeError) as exc:
-                _invalid(str(exc))
-        return normalized_request
+        return {"source_model": normalized_source, "hydrology": hydrology,
+                "boundary_links": links, "forcing_excess": forcing}
 
     @staticmethod
     def _verify_input_identities(request: Mapping[str, Any]) -> None:
@@ -1425,8 +1482,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--request", required=True, type=Path)
     parser.add_argument("--result", required=True, type=Path)
+    parser.add_argument("--preflight", action="store_true", help="Verify prepared hydraulic inputs without computing")
     args = parser.parse_args(argv)
-    exit_code = RasScenarioWorker.run(args.request, args.result)
+    exit_code = RasScenarioWorker.run(args.request, args.result, preflight=args.preflight)
     if exit_code != 0:
         sys.stderr.write(f"RAS scenario worker failed; result: {args.result}\n")
     return exit_code
