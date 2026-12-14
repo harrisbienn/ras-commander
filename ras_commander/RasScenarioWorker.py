@@ -52,6 +52,8 @@ class RasScenarioWorker:
     CRS_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.2"
     FORECAST_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.3"
     HYDRAULIC_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.4"
+    STAGE_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.5"
+    PREPARED_SCHEMAS = (HYDRAULIC_REQUEST_SCHEMA, STAGE_REQUEST_SCHEMA)
     LEGACY_REQUEST_SCHEMA = "ras-commander/scenario-worker-request/1.0"
     RESULT_SCHEMA = "ras-commander/scenario-worker-result/1.0"
 
@@ -211,7 +213,7 @@ class RasScenarioWorker:
         try:
             retained_request = RasScenarioWorker._load_request(request_file)
             request_sha256 = _json_sha256(retained_request)
-            hydraulic = retained_request.get("schema") == RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA
+            hydraulic = retained_request.get("schema") in RasScenarioWorker.PREPARED_SCHEMAS
             if hydraulic:
                 from . import _prepared_hydraulics as hydraulics
 
@@ -221,7 +223,7 @@ class RasScenarioWorker:
             request = RasScenarioWorker._validate_request(retained_request)
             if preflight:
                 if not hydraulic:
-                    _invalid("--preflight requires a prepared hydraulic request (1.4)")
+                    _invalid("--preflight requires a prepared hydraulic request (1.4 or 1.5)")
                 _, evidence = hydraulics.prepare(request, copy_workspace=False)
                 _write_json_new(result_file, {
                     "schema": "ras-commander/hydraulic-preflight/1.0",
@@ -535,7 +537,7 @@ class RasScenarioWorker:
     @staticmethod
     def _validate_request(payload: Mapping[str, Any]) -> Dict[str, Any]:
         forecast = payload.get("schema") == RasScenarioWorker.FORECAST_REQUEST_SCHEMA
-        hydraulic = payload.get("schema") == RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA
+        hydraulic = payload.get("schema") in RasScenarioWorker.PREPARED_SCHEMAS
         domain_fields = ({"prepared_model", "precipitation", "boundaries"} if hydraulic else
                          {"source_model", "hydrology", "boundary_links", "forcing_excess"})
         _require_keys(
@@ -548,7 +550,7 @@ class RasScenarioWorker:
         if payload["schema"] not in {
             RasScenarioWorker.REQUEST_SCHEMA, RasScenarioWorker.LEGACY_REQUEST_SCHEMA,
             RasScenarioWorker.CRS_REQUEST_SCHEMA,
-            RasScenarioWorker.FORECAST_REQUEST_SCHEMA, RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA,
+            RasScenarioWorker.FORECAST_REQUEST_SCHEMA, *RasScenarioWorker.PREPARED_SCHEMAS,
         }:
             raise RasScenarioWorkerError(
                 f"Unsupported RAS worker request schema: {payload['schema']!r}",

@@ -187,3 +187,85 @@ def test_packaged_schema_matches_request(case):
     schema = json.loads(schema_path.read_bytes())
     jsonschema.Draft202012Validator.check_schema(schema)
     jsonschema.validate(case[0], schema)
+
+
+@pytest.fixture
+def stage_case(case):
+    request, series, _ = case
+    request["schema"] = RasScenarioWorker.STAGE_REQUEST_SCHEMA
+    request["model_window"]["output_interval_minutes"] = 30
+    project = Path(request["prepared_model"]["project"])
+    plan = project.with_suffix(".p06")
+    plan.write_text(plan.read_text().replace("15MIN", "30MIN"))
+    flow = project.with_suffix(".u03")
+    trailer = flow.read_text().split("Precipitation Mode=")[-1]
+    first, second = request["boundaries"]
+    frame = series[first["dss_path"]]
+    frame.attrs.update(units="ft")
+    first.update(expected_bc_type="Stage Hydrograph", interval_minutes=15,
+                 dss_path=first["dss_path"].replace("/FLOW/", "/STAGE-HW-DS/"))
+    series[first["dss_path"]] = frame
+    second.update({k: v for k, v in first.items() if k not in {"mapping_id", "boundary_index"}})
+    blocks, geometry = [], ["Storage Area=Store"]
+    for row in (first, second):
+        name = row["bc_line"] = row["mapping_id"]
+        geometry.extend([f"BC Line Name={name}", "BC Line Storage Area=Store"])
+        blocks.extend([f"Boundary Location=,,,,,Store,,{name},", "Interval=1HOUR", "Stage Hydrograph= 0",
+                       "Stage Hydrograph Use Initial Stage=-1", f"DSS File={row['dss_file']}",
+                       f"DSS Path={row['dss_path']}", "Use DSS=True", "Use Fixed Start Time=False"])
+    project.with_suffix(".g03").write_text("\n".join(geometry) + "\n")
+    flow.write_text("\n".join(blocks) + "\nPrecipitation Mode=" + trailer)
+    request["prepared_model"]["tree_sha256"] = hydraulic._tree_identity(project.parent)["tree_sha256"]
+    return request, frame, project
+
+
+def test_stage_fanout_and_independent_clocks(stage_case, tmp_path):
+    request, _, _ = stage_case
+    code, receipt = invoke(tmp_path, request)
+    assert code == 0, receipt
+    assert receipt["solver_executed"] is False
+    rows = receipt["evidence"]["boundaries"]
+    assert [b["bc_line"] for b in rows] == ["North", "South"]
+    assert all(b["samples"] == 9 and b["interval_minutes"] == 15 and b["min_ft"] == -4 for b in rows)
+    assert receipt["evidence"]["model_window"]["output_interval_minutes"] == 30
+
+
+def test_stage_schema(stage_case):
+    jsonschema = pytest.importorskip("jsonschema")
+    path = Path(hydraulic.__file__).parent / "contracts" / "scenario-worker-request-v1.5.schema.json"
+    jsonschema.validate(stage_case[0], json.loads(path.read_bytes()))
+
+
+@pytest.mark.parametrize("problem", ["flow", "clock", "units", "type", "interval", "sentinel", "gap",
+                                    "duplicate", "swap", "producer", "area", "fixed", "legacy", "modified"])
+def test_stage_preflight_refuses_incompatible_inputs(stage_case, tmp_path, problem):
+    request, frame, project = stage_case
+    first, second = request["boundaries"]
+    if problem == "flow":
+        first["dss_path"] = first["dss_path"].replace("STAGE-HW-DS", "FLOW")
+    elif problem == "clock":
+        first["interval_minutes"] = 30
+    elif problem in ("units", "type", "interval"):
+        frame.attrs[problem] = {"units": "cfs", "type": "PER-AVER", "interval": 30}[problem]
+    elif problem in ("sentinel", "modified"):
+        frame.iloc[1, 0] = -901 if problem == "sentinel" else 11
+        if problem == "sentinel":
+            first["values_sha256"] = second["values_sha256"] = sha(frame["value"].to_numpy(dtype="<f8").tobytes())
+    elif problem == "gap":
+        frame.drop(index=frame.index[1], inplace=True)
+    elif problem == "duplicate":
+        second["bc_line"] = first["bc_line"]
+    elif problem == "swap":
+        first["bc_line"], second["bc_line"] = second["bc_line"], first["bc_line"]
+    elif problem == "producer":
+        second["upstream_response_id"] = "other"
+    elif problem == "legacy":
+        request["schema"] = RasScenarioWorker.HYDRAULIC_REQUEST_SCHEMA
+    else:
+        path = project.with_suffix(".g03" if problem == "area" else ".u03")
+        before, after = ("Line Storage Area=Store", "Line Storage Area=Other") if problem == "area" else ("False", "True")
+        path.write_text(path.read_text().replace(before, after, 1))
+        request["prepared_model"]["tree_sha256"] = hydraulic._tree_identity(project.parent)["tree_sha256"]
+    code, receipt = invoke(tmp_path, request)
+    assert code != 0 and receipt["status"] == "failed"
+    assert not Path(request["workspace"]).exists()

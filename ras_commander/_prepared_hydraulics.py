@@ -1,4 +1,4 @@
-"""Authenticate prepared hydraulic projects with direct rain and independent DSS inflows."""
+"""Authenticate prepared hydraulic projects with direct rain and DSS flows or stages."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import pandas as pd
 
 from .RasScenario import RasBoundaryLink, RasScenario, RasScenarioWorkspace
 from .RasScenarioWorker import (
+    RasScenarioWorker,
     _dss_pathname, _invalid, _nonempty_string, _object, _parse_model_time,
     _require_keys, _sha256, _sha256_string, _verify_file_sha256,
 )
@@ -85,14 +86,34 @@ def validate_inputs(payload: Mapping) -> dict:
     if not isinstance(raw, list) or not raw:
         _invalid("boundaries must be a nonempty array")
     boundaries = []
+    stages = payload["schema"] == RasScenarioWorker.STAGE_REQUEST_SCHEMA
+    locations = set()
+    sources = {}
     for value in raw:
         row = _fields(value, "mapping_id boundary_index sa_2d_name expected_bc_type dss_file dss_path sha256 "
-                      "upstream_response_id upstream_product_sha256 values_sha256", "boundary")
+                      "upstream_response_id upstream_product_sha256 values_sha256"
+                      + (" bc_line interval_minutes" if stages else ""), "boundary")
         _require(type(row["boundary_index"]) is int and row["boundary_index"] >= 0, "Invalid boundary_index")
         for key in ("mapping_id", "sa_2d_name", "expected_bc_type", "upstream_response_id"):
             row[key] = _nonempty_string(row[key], key)
         row["dss_path"] = _dss_pathname(row["dss_path"], "boundary.dss_path")
         row["dss_file"] = _relative(row["dss_file"]).as_posix()
+        if stages:
+            row["bc_line"] = _nonempty_string(row["bc_line"], "bc_line")
+            location = (row["sa_2d_name"].casefold(), row["bc_line"].casefold())
+            _require(location not in locations, f"Duplicate stage location: {location}")
+            locations.add(location)
+            minutes = row["interval_minutes"]
+            _require(type(minutes) is int and minutes > 0, "Expected positive integer stage interval_minutes")
+            _, parts = RasDss._split_dss_pathname(row["dss_path"])
+            _require(row["expected_bc_type"] == "Stage Hydrograph" and
+                     parts[2].upper() in {"STAGE", "STAGE-HW-DS"} and
+                     parts[4].casefold() in {f"{minutes}minute", f"{minutes // 60}hour" if minutes % 60 == 0 else None},
+                     "Expected stage DSS variable and interval")
+            # Multiple receiving lines may use one series, but must agree on its origin.
+            key = (row["dss_file"].casefold(), *(parts[i].casefold() for i in (0, 1, 2, 4, 5)))
+            source = tuple(row[k] for k in ("sha256", "upstream_response_id", "upstream_product_sha256", "values_sha256"))
+            _require(sources.setdefault(key, source) == source, "Conflicting shared stage provenance")
         boundaries.append(row)
     for key in ("mapping_id", "boundary_index"):
         _require(len({row[key] for row in boundaries}) == len(boundaries), f"Duplicate {key}")
@@ -130,7 +151,7 @@ def _one(text: str, name: str) -> str:
     return values[0].strip()
 
 
-def _read_flow(path: Path, row: dict, start: datetime, end: datetime, minutes: int) -> dict:
+def _read_series(path: Path, row: dict, start: datetime, end: datetime, minutes: int, *, stage: bool) -> dict:
     selector = row["dss_path"]
 
     def series_parts(value: str) -> tuple:
@@ -139,20 +160,55 @@ def _read_flow(path: Path, row: dict, start: datetime, end: datetime, minutes: i
 
     parts = series_parts(selector)
     records = [p for p in RasDss.get_catalog(path)["pathname"] if series_parts(p) == parts]
-    _require(bool(records) and parts[2] == "flow", f"Missing native FLOW series: {selector}")
+    units, variable = ("ft", "stage") if stage else ("cfs", "discharge")
+    if stage:
+        names = [name.casefold() for name in records]
+        _require(len(names) == len(set(names)) and selector.casefold() in names,
+                 f"Missing or ambiguous native stage record: {selector}")
+    else:
+        _require(bool(records) and parts[2] == "flow", f"Missing native FLOW series: {selector}")
     series = RasDss.read_timeseries(path, selector)
     expected = pd.date_range(start, end, freq=timedelta(minutes=minutes))
     series = series.loc[(series.index >= start) & (series.index <= end)]
-    _require(series.index.equals(expected) and expected[-1] == end, f"Incomplete discharge time axis: {selector}")
-    _require(series.attrs["units"].casefold() == "cfs" and series.attrs["type"].upper() == "INST-VAL"
-             and series.attrs["interval"] == minutes, f"Incompatible discharge units/type/interval: {selector}")
+    _require(series.index.equals(expected) and expected[-1] == end, f"Incomplete {variable} time axis: {selector}")
+    _require(series.attrs["units"].casefold() == units and series.attrs["type"].upper() == "INST-VAL"
+             and series.attrs["interval"] == minutes, f"Incompatible {variable} units/type/interval: {selector}")
     values = series["value"].to_numpy(dtype="<f8")
     actual = hashlib.sha256(values.tobytes()).hexdigest()
-    _require(np.isfinite(values).all() and (values > -1e30).all() and actual == row["values_sha256"],
-             f"Missing or mismatched signed discharge ordinates: {selector}")
-    return {**row, "native_record_count": len(records), "units": "cfs", "data_type": "INST-VAL",
+    _require(np.isfinite(values).all() and (values > -1e30).all() and actual == row["values_sha256"]
+             and not (stage and np.isin(values, [-901, -902, -9999]).any()),
+             f"Missing or mismatched signed {variable} ordinates: {selector}")
+    return {**row, "native_record_count": len(records), "units": units, "data_type": "INST-VAL",
             "samples": len(values), "interval_minutes": minutes, "first": start.isoformat(), "last": end.isoformat(),
-            "min_cfs": float(values.min()), "max_cfs": float(values.max())}
+            f"min_{units}": float(values.min()), f"max_{units}": float(values.max())}
+
+
+def _stage_binding(lines: list[str], row: dict) -> dict:
+    """Verify an unmodified DSS stage at one exact area, line and native index."""
+    block = RasUnsteady._select_boundary_block(
+        lines, **{k: row[k] for k in ("boundary_index", "sa_2d_name", "bc_line", "expected_bc_type")})
+    _require(block is not None, "Stage boundary selector did not match")
+    settings = {}
+    for line in lines[block["start_idx"] + 1:block["end_idx"]]:
+        if not line.strip():
+            continue
+        key, sep, value = line.partition("=")
+        _require(sep and key.strip() not in settings, f"Unexpected or duplicate stage setting: {key}")
+        settings[key.strip()] = value.strip()
+    inline = settings.pop("Interval", None)
+    initial = settings.pop("Stage Hydrograph Use Initial Stage", None)
+    _require(initial in {None, "-1", "0"}, "Unknown stage initialization")
+    _require(settings.pop("Stage Hydrograph", None) == "0" and
+             settings.pop("Use DSS", "").casefold() == "true" and
+             settings.pop("DSS Path", None) == row["dss_path"] and
+             _relative(settings.pop("DSS File", None)) == _relative(row["dss_file"]),
+             f"Prepared native stage binding differs: {row['mapping_id']}")
+    allowed = {"Stage Hydrograph TW Check": {"0"}, "Use Fixed Start Time": {"0", "false"},
+               "Fixed Start Date/Time": {"", ","}, "Is Critical Boundary": {"0", "false"},
+               "Critical Boundary Flow": {""}}
+    for key, value in settings.items():
+        _require(value.casefold() in allowed.get(key, ()), f"Unsupported stage modifier: {key}")
+    return {"inline_interval": inline, "use_initial_stage": initial}
 
 
 def _read_rain(path: Path, rain: dict, start: datetime, end: datetime) -> dict:
@@ -200,10 +256,19 @@ def _inspect(workspace: RasScenarioWorkspace, request: Mapping) -> dict:
     _require(newline["consistent"], "Inconsistent authored RAS text line endings")
     flow = workspace.unsteady_file
     rows = request["boundaries"]
-    links = tuple(RasBoundaryLink(**{k: row[k] for k in ("mapping_id", "boundary_index", "sa_2d_name",
+    links = tuple(RasBoundaryLink(bc_line=row.get("bc_line"), **{k: row[k] for k in ("mapping_id", "boundary_index", "sa_2d_name",
                                                           "expected_bc_type", "dss_path")}) for row in rows)
     crosswalk = RasScenario._geometry_boundary_crosswalk(workspace, links, plan_text)
     _require(all(crosswalk.values()), "Receiving boundary does not crosswalk to active geometry")
+    stages = request["schema"] == RasScenarioWorker.STAGE_REQUEST_SCHEMA
+    if stages:
+        lines = flow.read_text(encoding="latin-1").splitlines()
+        pairs = re.findall(r"^BC Line Name=([^\n]+)\nBC Line Storage Area=([^\n]+)",
+                           geometry.with_suffix("").read_text(encoding="latin-1"), re.MULTILINE)
+        locations = [(area.strip(), line.strip()) for line, area in pairs]
+        for row in rows:
+            _require(locations.count((row["sa_2d_name"], row["bc_line"])) == 1,
+                     f"Stage line must belong to the specified area exactly once: {row['mapping_id']}")
     roster = RasUnsteady.get_dss_boundaries(flow)
     active_indices = [int(row.boundary_index) for row in roster.itertuples() if str(row.use_dss).casefold() == "true"]
     _require(sorted(active_indices) == sorted(row["boundary_index"] for row in rows), "Active DSS boundary roster differs")
@@ -222,18 +287,24 @@ def _inspect(workspace: RasScenarioWorkspace, request: Mapping) -> dict:
             shutil.copyfile(workspace.project_folder / row["dss_file"], path)
             _verify_file_sha256(path, row["sha256"], row["dss_file"], "prepared_input_identity")
             return path
-        flows = []
+        series = []
         for row in rows:
+            if stages:
+                binding = _stage_binding(lines, row)
+                path = native_copy(row, f"stage-{row['boundary_index']}.dss")
+                series.append({**binding, **_read_series(path, row, start, end, row["interval_minutes"], stage=True)})
+                continue
             state = RasUnsteady.inspect_boundary_flow(flow, **{k: row[k] for k in ("boundary_index", "sa_2d_name", "expected_bc_type")})
             _require(state["use_dss"] and state["qmult"] == 1 and not state["unsupported_modifiers"] and
                      state["dss_path"] == row["dss_path"] and _relative(state["dss_file"]) == _relative(row["dss_file"]),
                      f"Prepared native flow binding or modifier differs: {row['mapping_id']}")
-            flows.append(_read_flow(native_copy(row, f"flow-{row['boundary_index']}.dss"), row, start, end, minutes))
+            path = native_copy(row, f"flow-{row['boundary_index']}.dss")
+            series.append(_read_series(path, row, start, end, minutes, stage=False))
         rainfall = _read_rain(native_copy(rain, "rain.dss"), rain, start, end)
     return {"model_window": window, "plan": model["plan"], "geometry": model["geometry"], "unsteady": model["unsteady"],
             "newlines": {"\r\n": "CRLF", "\n": "LF", "\r": "CR"}[newline["convention"]],
             "geometry_crosswalk": crosswalk, "product_crs": crs,
-            "boundaries": flows, "precipitation": rainfall}
+            "boundaries": series, "precipitation": rainfall}
 
 
 def verify_source_identity(request: Mapping) -> dict:
