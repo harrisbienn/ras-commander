@@ -56,7 +56,7 @@ Model execution and engineering acceptance remain separate gates.
 HEC-RAS scenario. It lets an orchestrator invoke RAS Commander from a dedicated
 RAS environment without importing RAS Commander into the orchestrator.
 
-### Prepared hydraulic projects (request 1.4)
+### Prepared hydraulic projects (requests 1.4 and 1.5)
 
 Use request 1.4 for a prepared project with direct hourly precipitation and
 storage-area inflows supplied by independent upstream responses. Each request
@@ -76,6 +76,17 @@ hourly grid family in millimetres, a stable footprint and explicit zeros on all
 valid cells after the forcing cutoff. The caller supplies the upstream response,
 product and source-storm identities and verifies their provenance, wet-grid
 equivalence and spatial coverage for its study.
+
+Use request 1.5 for a project whose active external DSS boundaries are all
+2D stage hydrographs. Set `expected_bc_type` to `Stage Hydrograph`, supply
+the exact `bc_line` in its `sa_2d_name`, and set `interval_minutes` on
+each boundary. The worker verifies signed instantaneous water levels in
+feet for `STAGE` or `STAGE-HW-DS` at the DSS interval, including both
+endpoints. For example, 15-minute stages and 30-minute result intervals
+over 96 hours require 385 input values and 193 result times. The inline
+table must be empty. Its interval is retained as evidence. Multiple lines
+may share a series when their producer, product and values agree.
+See `contracts/scenario-worker-request-v1.5.schema.json`.
 
 Specify absolute local paths for the project, executable, workspace and product
 directory. DSS paths are relative to the project. The prepared tree digest
